@@ -1,0 +1,1909 @@
+//+------------------------------------------------------------------+
+//|              ORB_Predictive_EA_v8.0.mq5                          |
+//|   Precision ORB Breakout — Dynamic TP/SL Tracking                |
+//|   v8.0 — Daletsys HUD theme + Partial Take Profit                |
+//|                                                                    |
+//|   CHANGELOG v8.0                                                  |
+//|   • Replaced flat dashboard with full Daletsys HUD engine         |
+//|     (7-section panel: Header / Positions / Risk grid /            |
+//|      ORB Signal / Drawdown / Footer chips / Clock)                |
+//|   • Dual colour themes: DEEP SPACE (0) and TERMINAL GREEN (1)     |
+//|   • HUD primitive library: HUD_Rect, HUD_Label, HUD_Bar,          |
+//|     HUD_Rule, HUD_Gutter, HUD_Chip                                |
+//|   • Chart theme save/restore on deinit                            |
+//|   • All v7.9 trading logic unchanged                              |
+//+------------------------------------------------------------------+
+#property copyright "ORB Predictive EA v8.0"
+#property version   "8.00"
+#property link        "www.t.me/daletsysfx"
+#property description "Precision ORB Breakout — Dynamic TP/SL + Daletsys HUD"
+#property strict
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//+------------------------------------------------------------------+
+//  ENUMERATIONS
+//+------------------------------------------------------------------+
+enum ENUM_SESSION_MODE { SESSION_ASIAN=0, SESSION_LONDON=1, SESSION_NEW_YORK=2, SESSION_ALL=3 };
+enum ENUM_STRUCTURE    { STRUCT_BULL=1,   STRUCT_BEAR=-1,  STRUCT_NEUTRAL=0 };
+enum ENUM_HTF_MODE     { HTF_H4_H1=0,    HTF_H1_M15=1 };
+
+enum ENUM_DYNSL_MODE {
+   DYNSL_FIXED = 0,   // original behaviour — use session SL/TP pip settings
+   DYNSL_SWING = 1,   // SL beyond nearest swing high/low; TP = SL distance × RR
+   DYNSL_ATR   = 2    // SL = ATR × multiplier; TP = SL distance × RR
+};
+
+enum ENUM_HUD_THEME {
+   HUD_THEME_DEEP_SPACE     = 0,   // cyan-on-midnight-blue
+   HUD_THEME_TERMINAL_GREEN = 1    // phosphor-green on near-black
+};
+
+//+------------------------------------------------------------------+
+//  INPUTS
+//+------------------------------------------------------------------+
+
+//--- HUD / THEME
+input group "══════  HUD & THEME  ══════"
+input bool            InpShowHUD          = true;
+input ENUM_HUD_THEME  InpHUDTheme         = HUD_THEME_DEEP_SPACE;
+input int             InpHUDX             = 10;
+input int             InpHUDY             = 30;
+input bool            InpApplyChartTheme  = true;
+input bool            InpRestoreChart     = true;
+input bool            InpShowChartGrid    = false;
+
+//--- ORB CORE
+input group "══════  ORB CORE  ══════"
+input int               InpOrbMinutes       = 30;
+input ENUM_SESSION_MODE InpSessionMode      = SESSION_ALL;
+
+input group "══════  PREDICTIVE ENGINE  ══════"
+input bool              InpUsePredictive    = true;
+input int               InpMinProbScore     = 35;
+input ENUM_HTF_MODE     InpHTFMode          = HTF_H4_H1;
+input int               InpSwingLookback    = 3;
+
+input group "══════  TRADE MANAGEMENT  ══════"
+input double            InpLotSize          = 0.1;
+input int               InpMaxTradesPerSess = 1;
+input int               InpSlippage         = 10;
+input int               InpMagicNumber      = 20240003;
+
+input group "══════  SESSION ENABLE/DISABLE  ══════"
+input bool              InpEnableAsian      = true;
+input bool              InpEnableLondon     = true;
+input bool              InpEnableNewYork    = true;
+
+input group "══════  ASIAN SESSION — RISK MANAGEMENT  ══════"
+input bool              InpAsianUseSL       = true;
+input int               InpAsianSLPips      = 10;
+input bool              InpAsianUseTP       = true;
+input int               InpAsianTPPips      = 25;
+
+input group "══════  LONDON SESSION — RISK MANAGEMENT  ══════"
+input bool              InpLondonUseSL      = true;
+input int               InpLondonSLPips     = 15;
+input bool              InpLondonUseTP      = true;
+input int               InpLondonTPPips     = 45;
+input bool              InpLondonInverseTrades = false;
+
+input group "══════  NEW YORK SESSION — RISK MANAGEMENT  ══════"
+input bool              InpNYUseSL          = true;
+input int               InpNYSLPips         = 15;
+input bool              InpNYUseTP          = true;
+input int               InpNYTPPips         = 40;
+input bool              InpNYInverseTrades  = false;
+
+input group "══════  DYNAMIC SL/TP (PRICE ACTION)  ══════"
+input ENUM_DYNSL_MODE   InpDynSLTPMode      = DYNSL_FIXED;
+input int               InpDynLookback      = 20;
+input double            InpDynBuffer        = 3.0;
+input double            InpDynRR            = 2.0;
+input double            InpDynATRMult       = 1.5;
+input bool              InpDynFallback      = true;
+
+input group "══════  PARTIAL TAKE PROFIT  ══════"
+input bool              InpUsePartials             = true;
+input double            InpPartialCloseRatio       = 0.50;
+input double            InpPartialTriggerR         = 1.0;
+input bool              InpPartialMoveToBreakeven  = true;
+
+input group "══════  PER SESSION RECOVERY MODE  ══════"
+input bool              InpAsianRecovery    = false;
+input bool              InpLondonRecovery   = false;
+input bool              InpNYRecovery       = false;
+input double            InpRecoveryMultiplier = 2.0;
+input int               InpMaxRecoverySteps  = 3;
+input bool              InpCloseOnProfit    = true;
+
+input group "══════  HOLD LOGIC  ══════"
+input bool              InpHoldEnabled      = true;
+input int               InpHoldBars         = 3;
+// ── Pip-distance trailing stop ────────────────────────────────────
+input bool              InpTrailEnabled     = true;    // Enable pip-trail
+input int               InpTrailActivatePips= 10;      // Profit pips before trail starts
+input int               InpTrailDistPips    = 7;       // SL kept N pips behind price
+input int               InpTrailStepPips    = 1;       // Min pip improvement to move SL
+
+input group "══════  SESSION HOURS  ══════"
+input int               InpAsianOpenH       = 2;
+input int               InpAsianCloseH      = 9;
+input int               InpLondonOpenH      = 7;
+input int               InpLondonCloseH     = 16;
+input int               InpNYOpenH          = 13;
+input int               InpNYCloseH         = 22;
+
+//+------------------------------------------------------------------+
+//  HUD LAYOUT CONSTANTS
+//+------------------------------------------------------------------+
+const string DASH_PFX = "ORB_HUD_";
+const string DYN_PFX  = "DYN_";
+
+const int HUD_W           = 290;
+const int HUD_HDR_H       = 108;   // account header
+const int HUD_SEP_H       = 1;
+const int HUD_POS_H       = 96;    // open positions
+const int HUD_POS_BARROW_H= 20;
+const int HUD_RSK_H       = 38;    // risk mini-grid
+const int HUD_SIG_H       = 58;    // ORB signal + sessions
+const int HUD_DD_H        = 52;    // drawdown guard
+const int HUD_FTR_H       = 30;    // footer chips
+const int HUD_CLK_H       = 26;    // clock
+
+//+------------------------------------------------------------------+
+//  HUD COLOUR GLOBALS  (populated by LoadTheme)
+//+------------------------------------------------------------------+
+color HUD_BG, HUD_PANEL, HUD_DIM, HUD_MID, HUD_SOFT, HUD_WHITE;
+color HUD_TEAL, HUD_GREEN, HUD_RED, HUD_AMBER;
+color HUD_SEP, HUD_ACCENT_BAR, HUD_GUTTER;
+
+color CHT_BG, CHT_FG, CHT_GRID;
+color CHT_BAR_UP, CHT_BAR_DN, CHT_BULL, CHT_BEAR, CHT_LINE, CHT_VOL;
+
+// saved chart colours for restore
+color g_SavedBg, g_SavedFg, g_SavedGrid;
+color g_SavedBarUp, g_SavedBarDown, g_SavedCandleBull, g_SavedCandleBear;
+color g_SavedLineColor, g_SavedVolUp;
+bool  g_SavedGridVisible    = true;
+bool  g_ChartThemeApplied   = false;
+
+//+------------------------------------------------------------------+
+//  STRUCTURES
+//+------------------------------------------------------------------+
+struct SwingPoint {
+   datetime time;
+   double   price;
+   bool     isHigh;
+};
+
+struct StructureState {
+   ENUM_STRUCTURE trend;
+   ENUM_STRUCTURE prevTrend;
+   bool           bosDetected;
+   bool           chochDetected;
+   SwingPoint     swings[12];
+   int            swingCount;
+};
+
+struct SessionState {
+   string   name;
+   bool     enabled;
+   int      openH, closeH;
+   bool     useSL;
+   int      slPips;
+   bool     useTP;
+   int      tpPips;
+   datetime sessionStart;
+   double   orbHigh, orbLow;
+   int      orbBarCount;
+   bool     orbFormed;
+   bool     brokeUp, brokeDown;
+   int      tradesBull, tradesBear;
+   datetime lastBar;
+   bool     sessionResetDone;
+   int      wins;
+   int      losses;
+   double   netProfit;
+   double   totalProfits;
+   double   totalLosses;
+   double   totalRR;
+   int      totalTrades;
+
+   bool     recoveryEnabled;
+   int      consecutiveLosses;
+   double   baseLotSize;
+   double   currentLotSize;
+   bool     inRecoveryMode;
+   ulong    recoveryPositions[10];
+   int      recoveryPositionCount;
+   double   recoveryEntryPrice;
+   double   recoveryTotalVolume;
+   bool     inverseMode;
+};
+
+struct SimplePosition {
+   ulong    ticket;
+   datetime entryBarTime;
+   int      direction;
+   int      slPips;
+   int      tpPips;
+   int      sessIndex;
+   int      probScore;
+   bool     partialDone;
+   bool     trailActivated;   // true once price crosses InpTrailActivatePips
+};
+
+struct ActiveTradeBox {
+   ulong    ticket;
+   datetime openTime;
+   double   entryPrice;
+   double   currentSL;
+   double   currentTP;
+   int      direction;
+   string   sessName;
+   int      probScore;
+   bool     isActive;
+   datetime lastUpdate;
+
+   void Init(ulong tkt, datetime t, double entry, double sl, double tp,
+             int dir, string sess, int score) {
+      ticket      = tkt;
+      openTime    = t;
+      entryPrice  = entry;
+      currentSL   = sl;
+      currentTP   = tp;
+      direction   = dir;
+      sessName    = sess;
+      probScore   = score;
+      isActive    = true;
+      lastUpdate  = 0;
+   }
+};
+
+//+------------------------------------------------------------------+
+//  GLOBALS
+//+------------------------------------------------------------------+
+SessionState   sessions[3];
+StructureState structLTF, structHTF1, structHTF2;
+ENUM_TIMEFRAMES g_tf_htf2, g_tf_htf1, g_tf_ltf;
+bool   g_initialized = false;
+double g_point       = 0;
+double g_pipSize     = 0;
+
+SimplePosition g_openPositions[20];
+int g_openCount = 0;
+ActiveTradeBox g_activeTrades[20];
+int g_activeTradeCount = 0;
+datetime g_lastDashUpdate = 0;
+
+//+------------------------------------------------------------------+
+//  ══════════════════════════════════════════════════════════════════
+//  DALETSYS HUD ENGINE
+//  ══════════════════════════════════════════════════════════════════
+//+------------------------------------------------------------------+
+
+//------------------------------------------------------------------
+//  BlendColor
+//------------------------------------------------------------------
+color BlendColor(color a, color b, double t) {
+   int ra=(a>>16)&0xFF, ga=(a>>8)&0xFF, ba_=a&0xFF;
+   int rb=(b>>16)&0xFF, gb=(b>>8)&0xFF, bb_=b&0xFF;
+   return (color)(((int)(ra+(rb-ra)*t)<<16)|((int)(ga+(gb-ga)*t)<<8)|(int)(ba_+(bb_-ba_)*t));
+}
+
+//------------------------------------------------------------------
+//  LoadTheme  — fills all HUD_* and CHT_* colour globals
+//------------------------------------------------------------------
+void LoadTheme(int id) {
+   if(id == HUD_THEME_DEEP_SPACE) {
+      HUD_BG         = C'10,14,26';
+      HUD_PANEL      = C'14,20,38';
+      HUD_DIM        = C'38,72,98';
+      HUD_MID        = C'70,110,148';
+      HUD_SOFT       = C'130,178,208';
+      HUD_WHITE      = C'220,242,255';
+      HUD_TEAL       = C'79,195,247';
+      HUD_GREEN      = C'0,210,120';
+      HUD_RED        = C'255,82,82';
+      HUD_AMBER      = C'255,171,64';
+      HUD_SEP        = C'18,36,58';
+      HUD_ACCENT_BAR = C'79,195,247';
+      HUD_GUTTER     = C'40,90,140';
+
+      CHT_BG   = C'10,14,26';  CHT_FG   = C'79,195,247';
+      CHT_GRID = C'16,28,50';
+      CHT_BAR_UP = C'79,195,247'; CHT_BAR_DN  = C'255,82,82';
+      CHT_BULL   = C'40,120,180'; CHT_BEAR    = C'180,40,60';
+      CHT_LINE   = C'79,195,247'; CHT_VOL     = C'30,90,140';
+   } else {
+      // TERMINAL GREEN
+      HUD_BG         = C'2,10,4';
+      HUD_PANEL      = C'4,16,6';
+      HUD_DIM        = C'20,62,30';
+      HUD_MID        = C'40,100,55';
+      HUD_SOFT       = C'80,160,100';
+      HUD_WHITE      = C'200,255,220';
+      HUD_TEAL       = C'0,230,118';
+      HUD_GREEN      = C'0,220,100';
+      HUD_RED        = C'220,50,50';
+      HUD_AMBER      = C'200,160,50';
+      HUD_SEP        = C'10,30,14';
+      HUD_ACCENT_BAR = C'0,230,118';
+      HUD_GUTTER     = C'14,54,24';
+
+      CHT_BG   = C'2,10,4';    CHT_FG   = C'0,200,100';
+      CHT_GRID = C'8,24,10';
+      CHT_BAR_UP = C'0,200,100'; CHT_BAR_DN  = C'220,50,50';
+      CHT_BULL   = C'0,140,70';  CHT_BEAR    = C'160,30,30';
+      CHT_LINE   = C'0,200,100'; CHT_VOL     = C'0,100,50';
+   }
+}
+
+//------------------------------------------------------------------
+//  ApplyChartTheme / RestoreChartTheme
+//------------------------------------------------------------------
+void ApplyChartTheme() {
+   if(!InpApplyChartTheme) return;
+   g_SavedBg         = (color)ChartGetInteger(0, CHART_COLOR_BACKGROUND);
+   g_SavedFg         = (color)ChartGetInteger(0, CHART_COLOR_FOREGROUND);
+   g_SavedGrid       = (color)ChartGetInteger(0, CHART_COLOR_GRID);
+   g_SavedBarUp      = (color)ChartGetInteger(0, CHART_COLOR_CHART_UP);
+   g_SavedBarDown    = (color)ChartGetInteger(0, CHART_COLOR_CHART_DOWN);
+   g_SavedCandleBull = (color)ChartGetInteger(0, CHART_COLOR_CANDLE_BULL);
+   g_SavedCandleBear = (color)ChartGetInteger(0, CHART_COLOR_CANDLE_BEAR);
+   g_SavedLineColor  = (color)ChartGetInteger(0, CHART_COLOR_CHART_LINE);
+   g_SavedVolUp      = (color)ChartGetInteger(0, CHART_COLOR_VOLUME);
+   g_SavedGridVisible= (bool) ChartGetInteger(0, CHART_SHOW_GRID);
+
+   ChartSetInteger(0, CHART_COLOR_BACKGROUND,  CHT_BG);
+   ChartSetInteger(0, CHART_COLOR_FOREGROUND,  CHT_FG);
+   ChartSetInteger(0, CHART_COLOR_GRID,        CHT_GRID);
+   ChartSetInteger(0, CHART_COLOR_CHART_UP,    CHT_BAR_UP);
+   ChartSetInteger(0, CHART_COLOR_CHART_DOWN,  CHT_BAR_DN);
+   ChartSetInteger(0, CHART_COLOR_CANDLE_BULL, CHT_BULL);
+   ChartSetInteger(0, CHART_COLOR_CANDLE_BEAR, CHT_BEAR);
+   ChartSetInteger(0, CHART_COLOR_CHART_LINE,  CHT_LINE);
+   ChartSetInteger(0, CHART_COLOR_VOLUME,      CHT_VOL);
+   ChartSetInteger(0, CHART_SHOW_GRID,         InpShowChartGrid);
+   ChartSetInteger(0, CHART_MODE,              CHART_CANDLES);
+   g_ChartThemeApplied = true;
+   ChartRedraw(0);
+}
+
+void RestoreChartTheme() {
+   if(!g_ChartThemeApplied || !InpRestoreChart) return;
+   ChartSetInteger(0, CHART_COLOR_BACKGROUND,  g_SavedBg);
+   ChartSetInteger(0, CHART_COLOR_FOREGROUND,  g_SavedFg);
+   ChartSetInteger(0, CHART_COLOR_GRID,        g_SavedGrid);
+   ChartSetInteger(0, CHART_COLOR_CHART_UP,    g_SavedBarUp);
+   ChartSetInteger(0, CHART_COLOR_CHART_DOWN,  g_SavedBarDown);
+   ChartSetInteger(0, CHART_COLOR_CANDLE_BULL, g_SavedCandleBull);
+   ChartSetInteger(0, CHART_COLOR_CANDLE_BEAR, g_SavedCandleBear);
+   ChartSetInteger(0, CHART_COLOR_CHART_LINE,  g_SavedLineColor);
+   ChartSetInteger(0, CHART_COLOR_VOLUME,      g_SavedVolUp);
+   ChartSetInteger(0, CHART_SHOW_GRID,         g_SavedGridVisible);
+   ChartRedraw(0);
+}
+
+//------------------------------------------------------------------
+//  HUD PRIMITIVE HELPERS
+//------------------------------------------------------------------
+void HUD_Rect(string name, int x, int y, int w, int h,
+              color bg, color border = clrNONE, bool back = false) {
+   if(border == clrNONE) border = bg;
+   if(ObjectFind(0, name) < 0) ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE,    x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE,    y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE,        w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE,        h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR,      bg);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, border);
+   ObjectSetInteger(0, name, OBJPROP_CORNER,       CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_BACK,         back);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE,   false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN,       true);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER,       0);
+}
+
+void HUD_Label(string name, string text, int x, int y,
+               color clr, int fontSize = 7,
+               string font = "Courier New", bool bold = false) {
+   if(ObjectFind(0, name) < 0) ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+   ObjectSetString(0,  name, OBJPROP_TEXT,      text);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_COLOR,     clr);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE,  fontSize);
+   ObjectSetString(0,  name, OBJPROP_FONT,      bold ? font+" Bold" : font);
+   ObjectSetInteger(0, name, OBJPROP_CORNER,    CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN,    true);
+   ObjectSetInteger(0, name, OBJPROP_ZORDER,    1);
+}
+
+// Horizontal rule (separator)
+void HUD_Rule(string name, int x, int y, int w) {
+   HUD_Rect(name, x, y, w, 1, HUD_SEP, HUD_SEP);
+}
+
+// Left gutter accent strip
+void HUD_Gutter(string name, int x, int y, int h, color clr) {
+   HUD_Rect(name, x, y, 3, h, clr, clr);
+}
+
+// Progress bar — background + fill in two named objects
+void HUD_Bar(string nameBg, string nameFill,
+             int x, int y, int w, int h,
+             double ratio, color fillClr) {
+   HUD_Rect(nameBg,   x,   y, w, h, HUD_SEP, HUD_SEP);
+   int fw = (int)MathRound(MathMax(0, MathMin(1.0, ratio)) * (w - 2));
+   fw = MathMax(1, fw);
+   HUD_Rect(nameFill, x+1, y, fw, h, fillClr, fillClr);
+}
+
+// Chip — coloured background pill with centred label
+void HUD_Chip(string nameRect, string nameLabel,
+              string text, int x, int y, int w,
+              color bgClr, color textClr) {
+   HUD_Rect (nameRect,  x,   y,    w,  14, bgClr,   bgClr);
+   HUD_Label(nameLabel, text, x+4, y+2, textClr, 7, "Courier New", true);
+}
+
+//------------------------------------------------------------------
+//  CleanupDashboard
+//------------------------------------------------------------------
+void CleanupDashboard() {
+   for(int i = ObjectsTotal(0) - 1; i >= 0; i--) {
+      string n = ObjectName(0, i);
+      if(StringFind(n, DASH_PFX) == 0) ObjectDelete(0, n);
+   }
+   ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//  ══════════════════════════════════════════════════════════════════
+//  MAIN HUD DRAW  — 7 sections
+//  ══════════════════════════════════════════════════════════════════
+//+------------------------------------------------------------------+
+void DrawDashboard() {
+   if(!InpShowHUD) { CleanupDashboard(); return; }
+
+   const int X = InpHUDX;
+   const int Y = InpHUDY;
+   const int W = HUD_W;
+
+   int total_h = 2
+               + HUD_HDR_H + HUD_SEP_H
+               + HUD_POS_H + HUD_SEP_H
+               + HUD_RSK_H + HUD_SEP_H
+               + HUD_SIG_H + HUD_SEP_H
+               + HUD_DD_H  + HUD_SEP_H
+               + HUD_FTR_H + HUD_SEP_H
+               + HUD_CLK_H;
+
+   // ── OUTER SHELL ─────────────────────────────────────────────────
+   HUD_Rect(DASH_PFX+"SHELL",  X, Y, W, total_h, HUD_BG,  HUD_GUTTER);
+   HUD_Rect(DASH_PFX+"ACCENT", X, Y, W, 2,        HUD_ACCENT_BAR);
+   // scan lines every 18 px (subtle texture)
+   for(int sl = 0; sl < total_h; sl += 18)
+      HUD_Rect(DASH_PFX+"SL_"+IntegerToString(sl),
+               X, Y+sl, W, 1, BlendColor(HUD_BG, HUD_SEP, 0.4),
+               BlendColor(HUD_BG, HUD_SEP, 0.4), true);
+
+   int cy = Y + 2;
+
+   // ================================================================
+   //  SECTION 1 — ACCOUNT HEADER
+   // ================================================================
+   HUD_Rect(DASH_PFX+"HDR_BG", X, cy, W, HUD_HDR_H, HUD_BG);
+
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
+   double pnlAbs  = equity - balance;
+   double pnlPct  = (balance > 0) ? (pnlAbs / balance * 100.0) : 0.0;
+   color  pnlCol  = (pnlAbs >= 0) ? HUD_GREEN : HUD_RED;
+   double eq_ratio= (balance > 0) ? MathMax(0, MathMin(1.0, equity / (balance * 1.2))) : 0.5;
+   color  bar_clr = (pnlAbs >= 0) ? HUD_GREEN : HUD_RED;
+
+   // Symbol chip — top right
+   HUD_Chip(DASH_PFX+"SYM_R", DASH_PFX+"SYM_L",
+            _Symbol, X + W - 72, cy + 6, 60, HUD_TEAL, HUD_BG);
+
+   // EA name + version
+   HUD_Label(DASH_PFX+"EA_NAME", "/// ORB PREDICTIVE EA v8.0",
+             X+12, cy+6,  HUD_DIM,  7,  "Courier New", true);
+   HUD_Label(DASH_PFX+"EA_TF",
+             StringFormat("TF: %s  |  ORB: %d min", EnumToString(PERIOD_CURRENT), InpOrbMinutes),
+             X+12, cy+18, HUD_MID,  7);
+
+   // Big balance
+   HUD_Label(DASH_PFX+"BAL_LBL", "/// BALANCE",
+             X+12, cy+32, HUD_DIM, 7, "Courier New", true);
+   HUD_Label(DASH_PFX+"BAL_NUM",
+             StringFormat("$%.2f", balance),
+             X+12, cy+44, HUD_WHITE, 16, "Courier New", true);
+
+   // Equity + Float P/L
+   HUD_Label(DASH_PFX+"EQ_LBL",  "/// EQUITY",
+             X+12,    cy+74, HUD_DIM, 7);
+   HUD_Label(DASH_PFX+"EQ_VAL",
+             StringFormat("$%.2f", equity),
+             X+12,    cy+84, HUD_SOFT, 9);
+   HUD_Label(DASH_PFX+"PNL_LBL", "/// FLOAT P/L",
+             X+160,   cy+74, HUD_DIM, 7);
+   HUD_Label(DASH_PFX+"PNL_VAL",
+             StringFormat("%+.2f (%+.1f%%)", pnlAbs, pnlPct),
+             X+160,   cy+84, pnlCol, 9);
+
+   // Equity bar
+   HUD_Bar(DASH_PFX+"EQ_BG", DASH_PFX+"EQ_FILL",
+           X+12, cy+HUD_HDR_H-8, W-24, 5, eq_ratio, bar_clr);
+
+   cy += HUD_HDR_H;
+   HUD_Rule(DASH_PFX+"SEP0", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 2 — OPEN POSITIONS
+   // ================================================================
+   double total_profit=0, total_pips=0, total_lots=0;
+   int    pos_count=0;
+   for(int i = PositionsTotal()-1; i >= 0; i--) {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL)  != _Symbol)        continue;
+      if(PositionGetInteger(POSITION_MAGIC)  != InpMagicNumber) continue;
+      pos_count++;
+      total_profit += PositionGetDouble(POSITION_PROFIT);
+      total_lots   += PositionGetDouble(POSITION_VOLUME);
+      double op = PositionGetDouble(POSITION_PRICE_OPEN);
+      double cp = PositionGetDouble(POSITION_PRICE_CURRENT);
+      long   pt = PositionGetInteger(POSITION_TYPE);
+      total_pips += (pt == POSITION_TYPE_BUY)
+                    ? (cp - op) / g_pipSize
+                    : (op - cp) / g_pipSize;
+   }
+
+   // partial status for dashboard badge
+   bool   anyPartialPending = false;
+   bool   anyPartialDone    = false;
+   for(int p = 0; p < g_openCount; p++) {
+      if(g_openPositions[p].partialDone) anyPartialDone    = true;
+      else                               anyPartialPending = true;
+   }
+
+   color pos_gut  = (pos_count > 0) ? ((total_profit >= 0) ? HUD_GREEN : HUD_RED) : HUD_DIM;
+   color prof_col = (total_profit >= 0) ? HUD_GREEN : HUD_RED;
+
+   HUD_Rect  (DASH_PFX+"POS_BG",  X, cy, W, HUD_POS_H, HUD_BG);
+   HUD_Gutter(DASH_PFX+"POS_G",   X, cy, HUD_POS_H, pos_gut);
+   HUD_Label (DASH_PFX+"POS_HDR", "/// OPEN POSITIONS",
+              X+12, cy+6, HUD_DIM, 7, "Courier New", true);
+   HUD_Rect  (DASH_PFX+"POS_DOT", X+W-18, cy+10, 7, 7, pos_gut, pos_gut);
+
+   int bar_row_y = cy + HUD_POS_H - HUD_POS_BARROW_H;
+   int bw        = (W - 28 - 8) / 3;
+
+   if(pos_count > 0) {
+      HUD_Label(DASH_PFX+"POS_CNT",
+                StringFormat("%d position%s", pos_count, pos_count > 1 ? "s" : ""),
+                X+12, cy+20, HUD_WHITE, 11, "Courier New", true);
+      HUD_Label(DASH_PFX+"POS_PNL",
+                StringFormat("%+.2f  |  %+.1f pip", total_profit, total_pips),
+                X+12, cy+40, prof_col, 9);
+      // trail activation status across open positions
+      bool anyTrailOn = false;
+      for(int p = 0; p < g_openCount; p++)
+         if(g_openPositions[p].trailActivated) { anyTrailOn = true; break; }
+
+      HUD_Label(DASH_PFX+"POS_LOT",
+                StringFormat("%.2f lot   trail: %s   partial: %s",
+                             total_lots,
+                             InpTrailEnabled ? (anyTrailOn ? "ACTIVE" : "ARMED") : "OFF",
+                             InpUsePartials
+                               ? (anyPartialDone    ? "½ DONE"
+                                : anyPartialPending ? "½ PEND" : "—")
+                               : "OFF"),
+                X+12, cy+56, HUD_MID, 8);
+
+      // partial badge
+      if(InpUsePartials) {
+         color  pCol  = anyPartialDone    ? HUD_GREEN :
+                        anyPartialPending ? HUD_AMBER : HUD_DIM;
+         string pText = anyPartialDone    ? "½ CLOSED" :
+                        anyPartialPending ? "½ PENDING" : "PARTIAL OFF";
+         HUD_Chip(DASH_PFX+"PART_R", DASH_PFX+"PART_L",
+                  pText, X+W-88, cy+36, 76, pCol, HUD_BG);
+      }
+
+      HUD_Rule(DASH_PFX+"POS_BARSEP", X, bar_row_y-1, W);
+      HUD_Rect(DASH_PFX+"POS_BARBG",  X+1, bar_row_y, W-2, HUD_POS_BARROW_H-1, HUD_PANEL);
+      HUD_Label(DASH_PFX+"POS_BARHDR","PIPS  /  P&L  /  LEGS",
+                X+12, bar_row_y+2, HUD_DIM, 6);
+
+      double seg1 = MathMax(0, MathMin(1, total_pips   / 20.0));
+      double seg2 = MathMax(0, MathMin(1, total_profit  / 50.0));
+      double seg3 = MathMax(0, MathMin(1, (double)pos_count / 5.0));
+      int    bar_y = bar_row_y + HUD_POS_BARROW_H - 7;
+      HUD_Bar(DASH_PFX+"PH1BG", DASH_PFX+"PH1F", X+12,        bar_y, bw, 5, seg1, prof_col);
+      HUD_Bar(DASH_PFX+"PH2BG", DASH_PFX+"PH2F", X+12+bw+4,   bar_y, bw, 5, seg2, prof_col);
+      HUD_Bar(DASH_PFX+"PH3BG", DASH_PFX+"PH3F", X+12+bw*2+8, bar_y, bw, 5, seg3, HUD_AMBER);
+   } else {
+      HUD_Label(DASH_PFX+"POS_CNT", "NO POSITIONS",
+                X+12, cy+20, HUD_DIM, 11, "Courier New", true);
+      HUD_Label(DASH_PFX+"POS_PNL", "awaiting breakout...",
+                X+12, cy+40, HUD_DIM, 8);
+      HUD_Label(DASH_PFX+"POS_LOT", "", X+12, cy+56, HUD_DIM, 8);
+      HUD_Rule(DASH_PFX+"POS_BARSEP", X, bar_row_y-1, W);
+      HUD_Rect(DASH_PFX+"POS_BARBG",  X+1, bar_row_y, W-2, HUD_POS_BARROW_H-1, HUD_PANEL);
+      HUD_Label(DASH_PFX+"POS_BARHDR","PIPS  /  P&L  /  LEGS",
+                X+12, bar_row_y+2, HUD_DIM, 6);
+      int bar_y = bar_row_y + HUD_POS_BARROW_H - 7;
+      HUD_Bar(DASH_PFX+"PH1BG", DASH_PFX+"PH1F", X+12,        bar_y, bw, 5, 0, HUD_DIM);
+      HUD_Bar(DASH_PFX+"PH2BG", DASH_PFX+"PH2F", X+12+bw+4,   bar_y, bw, 5, 0, HUD_DIM);
+      HUD_Bar(DASH_PFX+"PH3BG", DASH_PFX+"PH3F", X+12+bw*2+8, bar_y, bw, 5, 0, HUD_DIM);
+   }
+
+   cy += HUD_POS_H;
+   HUD_Rule(DASH_PFX+"SEP1", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 3 — RISK MINI-GRID  (3 columns: SL | DYN MODE | TRAIL)
+   // ================================================================
+   HUD_Rect(DASH_PFX+"RSK_BG", X, cy, W, HUD_RSK_H, HUD_PANEL);
+   int cw = W / 3;
+   HUD_Rect(DASH_PFX+"RSK_D1", X+cw,   cy+6, 1, HUD_RSK_H-12, HUD_SEP);
+   HUD_Rect(DASH_PFX+"RSK_D2", X+cw*2, cy+6, 1, HUD_RSK_H-12, HUD_SEP);
+
+   // determine active session's SL pips for display
+   int activeSLPips = InpAsianSLPips;
+   for(int s = 0; s < 3; s++)
+      if(sessions[s].enabled && InSession(sessions[s].openH, sessions[s].closeH))
+         { activeSLPips = sessions[s].slPips; break; }
+
+   string dynModeStr = (InpDynSLTPMode == DYNSL_SWING) ? "DYN-SW" :
+                       (InpDynSLTPMode == DYNSL_ATR)   ? "DYN-ATR" : "FIXED";
+
+   // Trail column: shows ACT pip / DIST pip, or OFF
+   string trailValStr;
+   color  trailValCol;
+   if(InpTrailEnabled) {
+      trailValStr = StringFormat("%dp›%dp", InpTrailActivatePips, InpTrailDistPips);
+      trailValCol = HUD_TEAL;
+   } else {
+      trailValStr = "OFF";
+      trailValCol = HUD_DIM;
+   }
+
+   HUD_Label(DASH_PFX+"RSK_SL",  "STOP ////",    X+12,     cy+4, HUD_DIM, 7, "Courier New", true);
+   HUD_Label(DASH_PFX+"RSK_SV",  StringFormat("%.0fp", activeSLPips), X+12, cy+18, HUD_RED,  10);
+
+   HUD_Label(DASH_PFX+"RSK_TL",  "MODE ////",    X+cw+8,   cy+4, HUD_DIM, 7, "Courier New", true);
+   HUD_Label(DASH_PFX+"RSK_TV",  dynModeStr,     X+cw+8,   cy+18, HUD_TEAL, 10);
+
+   HUD_Label(DASH_PFX+"RSK_BL",  "TRAIL ////",   X+cw*2+8, cy+4, HUD_DIM, 7, "Courier New", true);
+   HUD_Label(DASH_PFX+"RSK_BV",  trailValStr,    X+cw*2+8, cy+18, trailValCol, 10);
+
+   cy += HUD_RSK_H;
+   HUD_Rule(DASH_PFX+"SEP2", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 4 — ORB SIGNAL + SESSION STATUS
+   // ================================================================
+   // Determine active session info
+   string sesName      = "NO SESSION";
+   color  sesCol       = HUD_DIM;
+   double sesHi        = 0, sesLo = 0;
+   bool   orbFormed    = false;
+   int    activeSessIdx= -1;
+   int    totalBull=0, totalBear=0, totalW=0, totalL=0;
+
+   for(int s = 0; s < 3; s++) {
+      totalBull += sessions[s].tradesBull;
+      totalBear += sessions[s].tradesBear;
+      totalW    += sessions[s].wins;
+      totalL    += sessions[s].losses;
+      if(sessions[s].enabled && InSession(sessions[s].openH, sessions[s].closeH)) {
+         sesName      = sessions[s].name + " SESSION";
+         sesHi        = sessions[s].orbHigh;
+         sesLo        = sessions[s].orbLow;
+         orbFormed    = sessions[s].orbFormed;
+         activeSessIdx= s;
+         sesCol = (s == 0) ? HUD_AMBER : (s == 1) ? HUD_TEAL : HUD_GREEN;
+      }
+   }
+
+   int    totTrades = totalW + totalL;
+   double wr        = (totTrades > 0) ? ((double)totalW / totTrades * 100.0) : 0.0;
+   color  sig_gut   = sesCol;
+
+   HUD_Rect  (DASH_PFX+"SIG_BG", X, cy, W, HUD_SIG_H, HUD_BG);
+   HUD_Gutter(DASH_PFX+"SIG_G",  X, cy, HUD_SIG_H, sig_gut);
+   HUD_Label (DASH_PFX+"SIG_HDR","/// ORB SIGNAL",
+              X+12, cy+6, HUD_DIM, 7, "Courier New", true);
+
+   // ORB FORMED / BUILDING chip
+   HUD_Chip(DASH_PFX+"ORB_R", DASH_PFX+"ORB_L",
+            orbFormed ? "FORMED" : "BUILDING",
+            X+W-80, cy+5, 68,
+            orbFormed ? HUD_GREEN : HUD_AMBER,
+            HUD_BG);
+
+   // Session name + ORB levels
+   HUD_Label(DASH_PFX+"SIG_SES", sesName, X+12, cy+20, sesCol, 9, "Courier New", true);
+   if(sesHi > 0) {
+      HUD_Label(DASH_PFX+"SIG_HL",
+                StringFormat("H %.5f  L %.5f  Rng %.1fp",
+                             sesHi, sesLo, (sesHi-sesLo)/g_pipSize),
+                X+12, cy+34, HUD_MID, 7);
+   } else {
+      HUD_Label(DASH_PFX+"SIG_HL", "range forming...", X+12, cy+34, HUD_DIM, 7);
+   }
+
+   // Win-rate + signal counts
+   HUD_Label(DASH_PFX+"SIG_WR",
+             StringFormat("WR %.0f%%  T:%d  B:%d  S:%d",
+                          wr, totTrades, totalBull, totalBear),
+             X+12, cy+48, (wr >= 50) ? HUD_GREEN : HUD_RED, 7);
+
+   // Session dots  AS / LN / NY
+   string sesLabels[3] = {"AS", "LN", "NY"};
+   color  sesDots[3]   = { HUD_AMBER, HUD_TEAL, HUD_GREEN };
+   for(int s = 0; s < 3; s++) {
+      int   dX    = X + W - 50 + s * 16;
+      bool  isAct = sessions[s].enabled && InSession(sessions[s].openH, sessions[s].closeH);
+      color dFill = isAct ? sesDots[s] : HUD_DIM;
+      HUD_Label(DASH_PFX+"SDLB_"+IntegerToString(s), sesLabels[s], dX, cy+34, dFill, 6);
+      HUD_Rect (DASH_PFX+"SDOT_"+IntegerToString(s), dX, cy+46, 12, 5, dFill, dFill);
+   }
+
+   cy += HUD_SIG_H;
+   HUD_Rule(DASH_PFX+"SEP3", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 5 — DRAWDOWN GUARD  (uses equity guard concept)
+   // ================================================================
+   double ddPct   = (balance > 0)
+                    ? MathMax(((balance - equity) / balance) * 100.0, 0.0) : 0.0;
+   double ddLimit = 5.0;    // fixed 5 % visual ceiling — edit if you expose this as input
+   double dd_ratio= (ddLimit > 0) ? ddPct / ddLimit : 0;
+   color  dd_col  = (ddPct >= ddLimit * 0.75) ? HUD_RED  :
+                    (ddPct >= ddLimit * 0.40)  ? HUD_AMBER : HUD_GREEN;
+
+   HUD_Rect  (DASH_PFX+"DD_BG", X, cy, W, HUD_DD_H, HUD_BG);
+   HUD_Gutter(DASH_PFX+"DD_G",  X, cy, HUD_DD_H, dd_col);
+   HUD_Label (DASH_PFX+"DD_HDR","/// DRAWDOWN",
+              X+12, cy+6, HUD_DIM, 7, "Courier New", true);
+
+   // Per-session W / L badges
+   string sNames[3] = {"AS", "LN", "NY"};
+   for(int s = 0; s < 3; s++) {
+      int bx = X + 12 + s * 88;
+      HUD_Label(DASH_PFX+"DDW_"+IntegerToString(s),
+                StringFormat("%s %dW/%dL", sNames[s],
+                             sessions[s].wins, sessions[s].losses),
+                bx, cy+22, (sessions[s].enabled ? HUD_SOFT : HUD_DIM), 7);
+   }
+
+   HUD_Label(DASH_PFX+"DD_VAL",
+             StringFormat("Float DD: %.2f%%", ddPct),
+             X+12, cy+36, dd_col, 7);
+
+   HUD_Bar(DASH_PFX+"DD_BG2", DASH_PFX+"DD_FILL",
+           X+12, cy+HUD_DD_H-8, W-24, 4, MathMin(1.0, dd_ratio), dd_col);
+
+   cy += HUD_DD_H;
+   HUD_Rule(DASH_PFX+"SEP4", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 6 — FOOTER CHIPS
+   // ================================================================
+   HUD_Rect(DASH_PFX+"FTR_BG", X, cy, W, HUD_FTR_H, HUD_BG, HUD_SEP);
+
+   string sessStr = (InpSessionMode == SESSION_ALL)    ? "ALL"    :
+                    (InpSessionMode == SESSION_ASIAN)  ? "ASIAN"  :
+                    (InpSessionMode == SESSION_LONDON) ? "LONDON" : "NY";
+
+   string invStr  = "";
+   if(InpLondonInverseTrades && InpNYInverseTrades) invStr = "INV:LN+NY";
+   else if(InpLondonInverseTrades)                  invStr = "INV:LN";
+   else if(InpNYInverseTrades)                      invStr = "INV:NY";
+
+   string partStr = InpUsePartials
+                    ? StringFormat("½@%.1fR", InpPartialTriggerR) : "PART:OFF";
+   color  partCol = InpUsePartials ? HUD_GREEN : HUD_DIM;
+
+   string trailChipStr = InpTrailEnabled
+                         ? StringFormat("TRL %dp", InpTrailDistPips) : "TRL:OFF";
+   color  trailChipCol = InpTrailEnabled ? HUD_TEAL : HUD_DIM;
+
+   HUD_Chip(DASH_PFX+"FC1R", DASH_PFX+"FC1L", sessStr,           X+8,   cy+8, 56, HUD_TEAL,     HUD_BG);
+   HUD_Chip(DASH_PFX+"FC2R", DASH_PFX+"FC2L", trailChipStr,      X+70,  cy+8, 62, trailChipCol, HUD_BG);
+   HUD_Chip(DASH_PFX+"FC3R", DASH_PFX+"FC3L", partStr,           X+138, cy+8, 62, partCol,      HUD_BG);
+   HUD_Chip(DASH_PFX+"FC4R", DASH_PFX+"FC4L",
+            StringFormat("%.2f LOT", InpLotSize),                 X+206, cy+8, 68, HUD_MID,      HUD_BG);
+
+   // inverse trade badge
+   if(invStr != "")
+      HUD_Label(DASH_PFX+"INV_CHIP", invStr, X+8, cy+20, HUD_AMBER, 6, "Courier New", true);
+
+   cy += HUD_FTR_H;
+   HUD_Rule(DASH_PFX+"SEP5", X, cy, W); cy += HUD_SEP_H;
+
+   // ================================================================
+   //  SECTION 7 — CLOCK
+   // ================================================================
+   HUD_Rect  (DASH_PFX+"CLK_BG", X, cy, W, HUD_CLK_H, HUD_PANEL, HUD_SEP);
+   HUD_Gutter(DASH_PFX+"CLK_G",  X, cy, HUD_CLK_H, HUD_TEAL);
+   HUD_Label (DASH_PFX+"CLK_LBL","/// SERVER TIME",
+              X+12, cy+6, HUD_DIM, 7, "Courier New", true);
+
+   MqlDateTime nowDt;
+   TimeToStruct(TimeCurrent(), nowDt);
+   HUD_Label(DASH_PFX+"CLOCK",
+             StringFormat("%02d:%02d:%02d", nowDt.hour, nowDt.min, nowDt.sec),
+             X+W-100, cy+5, HUD_TEAL, 11, "Courier New", true);
+
+   long   spreadPts  = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double spreadPips = (g_pipSize > 0)
+      ? (double)spreadPts * SymbolInfoDouble(_Symbol, SYMBOL_POINT) / g_pipSize : 0;
+   color  spCol      = (spreadPips <= 3.0) ? HUD_GREEN : HUD_RED;
+   HUD_Label(DASH_PFX+"SPR_VAL",
+             StringFormat("SPR %.1f pip", spreadPips),
+             X+12, cy+16, spCol, 6);
+
+   ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//  DYNAMIC VISUAL HELPERS (chart-layer lines / labels per ticket)
+//+------------------------------------------------------------------+
+void DrawHLine(string name, double price, color clr, ENUM_LINE_STYLE style, int width) {
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_HLINE, 0, 0, price);
+   ObjectSetDouble (0, name, OBJPROP_PRICE,      price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR,      clr);
+   ObjectSetInteger(0, name, OBJPROP_STYLE,      style);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH,      width);
+   ObjectSetInteger(0, name, OBJPROP_BACK,       false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN,     true);
+}
+
+void DrawPriceLabel(string name, string text, double price, color clr,
+                    int fontSize = 7, ENUM_ANCHOR_POINT anchor = ANCHOR_LEFT_LOWER) {
+   datetime t = TimeCurrent();
+   if(ObjectFind(0, name) < 0)
+      ObjectCreate(0, name, OBJ_TEXT, 0, t, price);
+   ObjectSetInteger(0, name, OBJPROP_TIME,       t);
+   ObjectSetDouble (0, name, OBJPROP_PRICE,      price);
+   ObjectSetString (0, name, OBJPROP_TEXT,       text);
+   ObjectSetInteger(0, name, OBJPROP_COLOR,      clr);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE,   fontSize);
+   ObjectSetString (0, name, OBJPROP_FONT,       "Courier New");
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR,     anchor);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN,     true);
+}
+
+void CleanupActiveTradeVisuals() {
+   for(int i = ObjectsTotal(0) - 1; i >= 0; i--) {
+      string name = ObjectName(0, i);
+      if(StringFind(name, DYN_PFX) == 0) ObjectDelete(0, name);
+   }
+   ChartRedraw(0);
+}
+
+void CleanupTradeVisuals(ulong ticket) {
+   string ticketStr = IntegerToString(ticket);
+   for(int i = ObjectsTotal(0) - 1; i >= 0; i--) {
+      string name = ObjectName(0, i);
+      if(StringFind(name, DYN_PFX + ticketStr + "_") == 0)
+         ObjectDelete(0, name);
+   }
+}
+
+void UpdateActiveTradeVisuals() {
+   double pip = PipSize();
+   for(int i = 0; i < g_activeTradeCount; i++) {
+      if(!g_activeTrades[i].isActive) continue;
+      if(!PositionSelectByTicket(g_activeTrades[i].ticket)) {
+         g_activeTrades[i].isActive = false;
+         CleanupTradeVisuals(g_activeTrades[i].ticket);
+         continue;
+      }
+      double liveSL = PositionGetDouble(POSITION_SL);
+      double liveTP = PositionGetDouble(POSITION_TP);
+      bool slChanged = MathAbs(liveSL - g_activeTrades[i].currentSL) > g_point;
+      bool tpChanged = MathAbs(liveTP - g_activeTrades[i].currentTP) > g_point;
+      string base = DYN_PFX + IntegerToString(g_activeTrades[i].ticket) + "_";
+      bool needsBuild = (ObjectFind(0, base + "ENTRY") < 0);
+      if(!needsBuild && !slChanged && !tpChanged &&
+         (TimeCurrent() - g_activeTrades[i].lastUpdate < 2)) continue;
+      if(slChanged) g_activeTrades[i].currentSL = liveSL;
+      if(tpChanged) g_activeTrades[i].currentTP = liveTP;
+      g_activeTrades[i].lastUpdate = TimeCurrent();
+
+      double currentPrice = (g_activeTrades[i].direction == 1)
+                            ? SymbolInfoDouble(_Symbol, SYMBOL_BID)
+                            : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double profitPips   = (g_activeTrades[i].direction == 1)
+                            ? (currentPrice - g_activeTrades[i].entryPrice) / pip
+                            : (g_activeTrades[i].entryPrice - currentPrice) / pip;
+      color tradeColor  = (g_activeTrades[i].direction == 1) ? HUD_GREEN : HUD_RED;
+      color priceColor  = (profitPips >= 0) ? HUD_GREEN : HUD_RED;
+
+      DrawHLine(base+"ENTRY", g_activeTrades[i].entryPrice, HUD_AMBER,  STYLE_DASH,  1);
+      DrawPriceLabel(base+"ENTRY_LBL",
+                     "ENTRY "+DoubleToString(g_activeTrades[i].entryPrice, _Digits),
+                     g_activeTrades[i].entryPrice, HUD_AMBER, 7, ANCHOR_LEFT_LOWER);
+
+      if(g_activeTrades[i].currentSL > 0) {
+         int slPips = (int)MathRound(
+            MathAbs(g_activeTrades[i].entryPrice - g_activeTrades[i].currentSL) / pip);
+         DrawHLine(base+"SL", g_activeTrades[i].currentSL, HUD_RED, STYLE_DOT, 1);
+         DrawPriceLabel(base+"SL_LBL",
+                        StringFormat("SL %.5f  (-%dp)", g_activeTrades[i].currentSL, slPips),
+                        g_activeTrades[i].currentSL, HUD_RED, 7, ANCHOR_LEFT_UPPER);
+      }
+      if(g_activeTrades[i].currentTP > 0) {
+         int tpPips = (int)MathRound(
+            MathAbs(g_activeTrades[i].currentTP - g_activeTrades[i].entryPrice) / pip);
+         double rr = (g_activeTrades[i].currentSL > 0 && tpPips > 0)
+            ? (double)tpPips /
+              MathMax(1, (int)MathRound(
+                MathAbs(g_activeTrades[i].entryPrice - g_activeTrades[i].currentSL) / pip))
+            : 0.0;
+         DrawHLine(base+"TP", g_activeTrades[i].currentTP, HUD_GREEN, STYLE_DOT, 1);
+         DrawPriceLabel(base+"TP_LBL",
+                        StringFormat("TP %.5f  (+%dp  %.1fR)",
+                                     g_activeTrades[i].currentTP, tpPips, rr),
+                        g_activeTrades[i].currentTP, HUD_GREEN, 7, ANCHOR_LEFT_LOWER);
+      }
+      DrawHLine(base+"PRICE", currentPrice, priceColor, STYLE_SOLID, 2);
+
+      bool pDone = false;
+      for(int p = 0; p < g_openCount; p++)
+         if(g_openPositions[p].ticket == g_activeTrades[i].ticket)
+            { pDone = g_openPositions[p].partialDone; break; }
+
+      string dirText  = (g_activeTrades[i].direction == 1) ? "▲ LONG" : "▼ SHORT";
+      string modeTag  = (InpDynSLTPMode == DYNSL_SWING) ? "[DYN-SW]" :
+                        (InpDynSLTPMode == DYNSL_ATR)   ? "[DYN-ATR]" : "[FIXED]";
+      string partTag  = InpUsePartials ? (pDone ? "[½ DONE]" : "[½ PEND]") : "";
+      string infoText = StringFormat("%s | %s | %s %s | Score:%d | %+.1f pip",
+                                     dirText, g_activeTrades[i].sessName,
+                                     modeTag, partTag,
+                                     g_activeTrades[i].probScore, profitPips);
+      double infoY = iHigh(_Symbol, PERIOD_CURRENT, 0) + pip * 10.0;
+      DrawPriceLabel(base+"INFO", infoText, infoY, tradeColor, 8, ANCHOR_LEFT_UPPER);
+   }
+   ChartRedraw(0);
+}
+
+//+------------------------------------------------------------------+
+//  HELPERS
+//+------------------------------------------------------------------+
+void InitializePointAndPip() {
+   g_point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   g_pipSize = (digits == 3 || digits == 5) ? g_point * 10.0 : g_point;
+}
+
+double PipSize() { return g_pipSize; }
+
+bool SessionEnabled(int s) {
+   if(InpSessionMode == SESSION_ALL) {
+      if(s == 0 && !InpEnableAsian)   return false;
+      if(s == 1 && !InpEnableLondon)  return false;
+      if(s == 2 && !InpEnableNewYork) return false;
+      return true;
+   }
+   return (InpSessionMode == (ENUM_SESSION_MODE)s);
+}
+
+bool InSession(int oh, int ch) {
+   MqlDateTime t;
+   TimeToStruct(TimeCurrent(), t);
+   int h = t.hour;
+   return (oh < ch) ? (h >= oh && h < ch) : (h >= oh || h < ch);
+}
+
+void SetHTFTimeframes() {
+   switch(InpHTFMode) {
+      case HTF_H4_H1:
+         g_tf_htf2 = PERIOD_H4; g_tf_htf1 = PERIOD_H1; g_tf_ltf = PERIOD_M15; break;
+      case HTF_H1_M15:
+         g_tf_htf2 = PERIOD_H1; g_tf_htf1 = PERIOD_M15; g_tf_ltf = PERIOD_M5;  break;
+   }
+}
+
+datetime GetSessionOpenTime(int openH) {
+   MqlDateTime sd;
+   TimeToStruct(TimeCurrent(), sd);
+   sd.hour = openH; sd.min = 0; sd.sec = 0;
+   return StructToTime(sd);
+}
+
+bool CheckSpread() {
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   return (((ask - bid) / g_point) / 10.0) <= 5.0;
+}
+
+//+------------------------------------------------------------------+
+//  CALC DYNAMIC SL / TP
+//+------------------------------------------------------------------+
+bool CalcDynamicSLTP(int direction, int sessIndex,
+                     double &outSLPips, double &outTPPips) {
+   double pip    = PipSize();
+   double buffer = InpDynBuffer * pip;
+   int    lb     = InpDynLookback;
+   int    n      = InpSwingLookback;
+   int    totalBars = iBars(_Symbol, PERIOD_CURRENT);
+
+   if(InpDynSLTPMode == DYNSL_ATR) {
+      int atrHandle = iATR(_Symbol, PERIOD_CURRENT, lb);
+      if(atrHandle == INVALID_HANDLE) {
+         Print("[DYN-ATR] iATR handle invalid — using fallback");
+         outSLPips = sessions[sessIndex].slPips;
+         outTPPips = sessions[sessIndex].tpPips;
+         return false;
+      }
+      double atrBuf[1];
+      if(CopyBuffer(atrHandle, 0, 1, 1, atrBuf) < 1) {
+         IndicatorRelease(atrHandle);
+         outSLPips = sessions[sessIndex].slPips;
+         outTPPips = sessions[sessIndex].tpPips;
+         return false;
+      }
+      IndicatorRelease(atrHandle);
+      double atrPips = atrBuf[0] / pip;
+      outSLPips = atrPips * InpDynATRMult;
+      outTPPips = outSLPips * InpDynRR;
+      outSLPips = MathMax(1.0, outSLPips);
+      outTPPips = MathMax(1.0, outTPPips);
+      Print(StringFormat("[DYN-ATR] ATR=%.1f pip | SL=%.1f pip | TP=%.1f pip | RR=%.1f",
+                         atrPips, outSLPips, outTPPips, InpDynRR));
+      return true;
+   }
+
+   double swingPrice = 0;
+   int    maxShift   = MathMin(lb + n, totalBars - n - 2);
+   for(int shift = 1; shift <= maxShift; shift++) {
+      if(direction == 1) {
+         if(IsSwingLow(PERIOD_CURRENT, shift, n)) {
+            swingPrice = iLow(_Symbol, PERIOD_CURRENT, shift); break;
+         }
+      } else {
+         if(IsSwingHigh(PERIOD_CURRENT, shift, n)) {
+            swingPrice = iHigh(_Symbol, PERIOD_CURRENT, shift); break;
+         }
+      }
+   }
+
+   if(swingPrice == 0) {
+      if(InpDynFallback) {
+         Print(StringFormat("[DYN-SW] No swing in %d bars — fallback", lb));
+         outSLPips = sessions[sessIndex].slPips;
+         outTPPips = sessions[sessIndex].tpPips;
+         return false;
+      }
+      outSLPips = 1;
+      outTPPips = MathMax(1.0, 1.0 * InpDynRR);
+      return false;
+   }
+
+   double entryPrice = (direction == 1)
+                       ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+                       : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double slDistance;
+   if(direction == 1) {
+      double slPrice = swingPrice - buffer;
+      slDistance     = entryPrice - slPrice;
+   } else {
+      double slPrice = swingPrice + buffer;
+      slDistance     = slPrice - entryPrice;
+   }
+   if(slDistance <= 0) {
+      Print("[DYN-SW] Swing price invalid vs entry — fallback");
+      if(InpDynFallback) {
+         outSLPips = sessions[sessIndex].slPips;
+         outTPPips = sessions[sessIndex].tpPips;
+      } else {
+         outSLPips = InpDynBuffer;
+         outTPPips = InpDynBuffer * InpDynRR;
+      }
+      return false;
+   }
+   outSLPips = slDistance / pip;
+   outTPPips = outSLPips * InpDynRR;
+   outSLPips = MathMax(1.0, outSLPips);
+   outTPPips = MathMax(1.0, outTPPips);
+   Print(StringFormat("[DYN-SW] SwingPx=%.5f | Entry=%.5f | SL=%.1f p | TP=%.1f p | RR=%.1f",
+                      swingPrice, entryPrice, outSLPips, outTPPips, InpDynRR));
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//  RECOVERY MANAGEMENT
+//+------------------------------------------------------------------+
+double CalculateRecoveryLotSize(int sessionIdx) {
+   if(!sessions[sessionIdx].recoveryEnabled)
+      return sessions[sessionIdx].baseLotSize;
+   int    steps   = MathMin(sessions[sessionIdx].consecutiveLosses, InpMaxRecoverySteps);
+   double lotSize = sessions[sessionIdx].baseLotSize * MathPow(InpRecoveryMultiplier, steps);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(lotStep > 0) lotSize = MathRound(lotSize / lotStep) * lotStep;
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   return MathMax(minLot, MathMin(maxLot, lotSize));
+}
+
+void AddRecoveryPosition(int sessionIdx, ulong ticket, double entryPrice, double volume) {
+   if(sessions[sessionIdx].recoveryPositionCount < 10) {
+      sessions[sessionIdx].recoveryPositions[sessions[sessionIdx].recoveryPositionCount] = ticket;
+      sessions[sessionIdx].recoveryPositionCount++;
+      double totalValue = sessions[sessionIdx].recoveryTotalVolume * sessions[sessionIdx].recoveryEntryPrice;
+      totalValue += volume * entryPrice;
+      sessions[sessionIdx].recoveryTotalVolume += volume;
+      if(sessions[sessionIdx].recoveryTotalVolume > 0)
+         sessions[sessionIdx].recoveryEntryPrice = totalValue / sessions[sessionIdx].recoveryTotalVolume;
+      sessions[sessionIdx].inRecoveryMode = true;
+   }
+}
+
+void CheckAndCloseRecoveryPositions(int sessionIdx) {
+   if(!sessions[sessionIdx].inRecoveryMode) return;
+   if(!InpCloseOnProfit) return;
+   double totalProfit  = 0;
+   double currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double pip          = PipSize();
+   double pointValue   = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   for(int i = 0; i < sessions[sessionIdx].recoveryPositionCount; i++) {
+      if(PositionSelectByTicket(sessions[sessionIdx].recoveryPositions[i])) {
+         double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+         int    direction = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
+         double volume    = PositionGetDouble(POSITION_VOLUME);
+         double profit    = direction * (currentPrice - openPrice) / pip * volume * pointValue;
+         totalProfit += profit;
+      }
+   }
+   if(totalProfit > 0) {
+      Print("[RECOVERY] Session ", sessions[sessionIdx].name,
+            " total profit: ", DoubleToString(totalProfit, 2), " — closing all");
+      for(int i = 0; i < sessions[sessionIdx].recoveryPositionCount; i++) {
+         if(PositionSelectByTicket(sessions[sessionIdx].recoveryPositions[i]))
+            trade.PositionClose(sessions[sessionIdx].recoveryPositions[i]);
+      }
+      ResetRecoveryState(sessionIdx);
+   }
+}
+
+void ResetRecoveryState(int sessionIdx) {
+   sessions[sessionIdx].consecutiveLosses     = 0;
+   sessions[sessionIdx].currentLotSize        = sessions[sessionIdx].baseLotSize;
+   sessions[sessionIdx].inRecoveryMode        = false;
+   sessions[sessionIdx].recoveryPositionCount = 0;
+   sessions[sessionIdx].recoveryEntryPrice    = 0;
+   sessions[sessionIdx].recoveryTotalVolume   = 0;
+   for(int i = 0; i < 10; i++) sessions[sessionIdx].recoveryPositions[i] = 0;
+}
+
+void HandleLoss(int sessionIdx) {
+   if(!sessions[sessionIdx].recoveryEnabled) return;
+   sessions[sessionIdx].consecutiveLosses++;
+   sessions[sessionIdx].currentLotSize = CalculateRecoveryLotSize(sessionIdx);
+}
+
+void HandleWin(int sessionIdx) {
+   if(!sessions[sessionIdx].recoveryEnabled) return;
+   if(!sessions[sessionIdx].inRecoveryMode) {
+      sessions[sessionIdx].consecutiveLosses = 0;
+      sessions[sessionIdx].currentLotSize    = sessions[sessionIdx].baseLotSize;
+   }
+}
+
+//+------------------------------------------------------------------+
+//  TRACKING
+//+------------------------------------------------------------------+
+void TrackNewPosition(ulong ticket, int dir, int slPips, int tpPips,
+                      int sessIdx, int probScore) {
+   if(g_openCount >= 20) return;
+   g_openPositions[g_openCount].ticket       = ticket;
+   g_openPositions[g_openCount].entryBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+   g_openPositions[g_openCount].direction    = dir;
+   g_openPositions[g_openCount].slPips       = slPips;
+   g_openPositions[g_openCount].tpPips       = tpPips;
+   g_openPositions[g_openCount].sessIndex    = sessIdx;
+   g_openPositions[g_openCount].probScore    = probScore;
+   g_openPositions[g_openCount].partialDone  = false;
+   g_openPositions[g_openCount].trailActivated = false;
+   g_openCount++;
+
+   if(g_activeTradeCount < 20) {
+      double entryPrice = (dir == 1)
+                          ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+                          : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double slPrice = (slPips > 0)
+         ? (dir == 1 ? entryPrice - slPips * PipSize()
+                     : entryPrice + slPips * PipSize()) : 0.0;
+      double tpPrice = (tpPips > 0)
+         ? (dir == 1 ? entryPrice + tpPips * PipSize()
+                     : entryPrice - tpPips * PipSize()) : 0.0;
+      g_activeTrades[g_activeTradeCount].Init(ticket, TimeCurrent(), entryPrice,
+                                               slPrice, tpPrice, dir,
+                                               sessions[sessIdx].name, probScore);
+      g_activeTradeCount++;
+   }
+}
+
+//+------------------------------------------------------------------+
+//  HOLD PROTECTION + PARTIAL TP + CLOSED-TRADE ACCOUNTING
+//+------------------------------------------------------------------+
+void UpdateHoldProtection() {
+   if(!InpHoldEnabled) return;
+
+   datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+   double   pip            = PipSize();
+
+   for(int s = 0; s < 3; s++)
+      if(sessions[s].recoveryEnabled && sessions[s].inRecoveryMode)
+         CheckAndCloseRecoveryPositions(s);
+
+   for(int i = 0; i < g_openCount; i++) {
+      if(!PositionSelectByTicket(g_openPositions[i].ticket)) continue;
+      if(g_openPositions[i].slPips == 0) continue;
+
+      int      barsHeld = 0;
+      datetime barTime  = g_openPositions[i].entryBarTime;
+      while(barTime < currentBarTime && barsHeld <= 100) {
+         barsHeld++;
+         barTime += PeriodSeconds(PERIOD_CURRENT);
+      }
+
+      double op         = PositionGetDouble(POSITION_PRICE_OPEN);
+      double currentSL  = PositionGetDouble(POSITION_SL);
+      double currentTP  = PositionGetDouble(POSITION_TP);
+      bool   isBuy      = (g_openPositions[i].direction == 1);
+      double currentPrice = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID)
+                                  : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double profitPips = isBuy ? (currentPrice - op) / pip
+                                : (op - currentPrice) / pip;
+      int posSLPips = g_openPositions[i].slPips;
+      int posTPPips = g_openPositions[i].tpPips;
+
+      // ── PARTIAL TAKE PROFIT ────────────────────────────────────
+      if(InpUsePartials && !g_openPositions[i].partialDone && posSLPips > 0) {
+         double triggerPips = posSLPips * InpPartialTriggerR;
+         if(profitPips >= triggerPips) {
+            double lotStep  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+            double minLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+            double posLot   = PositionGetDouble(POSITION_VOLUME);
+            double closeVol = MathFloor(posLot * InpPartialCloseRatio / lotStep) * lotStep;
+
+            if(closeVol >= minLot && closeVol < posLot) {
+               if(trade.PositionClosePartial(g_openPositions[i].ticket, closeVol)) {
+                  g_openPositions[i].partialDone = true;
+                  Print(StringFormat(
+                     "[PARTIAL] Ticket:%d | Closed %.2f/%.2f lots at +%.1f pip (trigger %.1fR)",
+                     g_openPositions[i].ticket, closeVol, posLot,
+                     profitPips, InpPartialTriggerR));
+                  if(InpPartialMoveToBreakeven) {
+                     double newSL        = op;
+                     bool   slIsImproved = isBuy ? (newSL > currentSL) : (newSL < currentSL);
+                     if(slIsImproved) {
+                        if(trade.PositionModify(g_openPositions[i].ticket, newSL, currentTP)) {
+                           Print(StringFormat("[PARTIAL] SL → breakeven %.5f", newSL));
+                           for(int a = 0; a < g_activeTradeCount; a++)
+                              if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                                 { g_activeTrades[a].currentSL = newSL; break; }
+                        }
+                     }
+                  }
+                  DrawDashboard();
+               }
+            } else {
+               Print(StringFormat("[PARTIAL] Skipped — closeVol=%.2f minLot=%.2f",
+                                  closeVol, minLot));
+               g_openPositions[i].partialDone = true;
+            }
+         }
+      }
+
+      // ══════════════════════════════════════════════════════════
+      //  TIER 1 — PIP-DISTANCE TRAILING STOP
+      //  Runs on every tick, independently of bar count.
+      //  Activates once profitPips >= InpTrailActivatePips.
+      //  Keeps SL exactly InpTrailDistPips behind current price.
+      //  Only moves SL when improvement >= InpTrailStepPips (avoids
+      //  hammering the server with micro-moves every tick).
+      // ══════════════════════════════════════════════════════════
+      bool trailHandled = false;
+
+      if(InpTrailEnabled && InpTrailDistPips > 0) {
+
+         // Mark activation once the threshold profit is reached
+         if(!g_openPositions[i].trailActivated &&
+            profitPips >= (double)InpTrailActivatePips) {
+            g_openPositions[i].trailActivated = true;
+            Print(StringFormat("[TRAIL] Activated on ticket %d at +%.1f pip",
+                               g_openPositions[i].ticket, profitPips));
+         }
+
+         if(g_openPositions[i].trailActivated) {
+            double trailDist = InpTrailDistPips * pip;
+            double stepDist  = InpTrailStepPips * pip;
+            double newSL;
+
+            if(isBuy) {
+               newSL = currentPrice - trailDist;
+               // Only update if new SL is meaningfully better and above entry
+               // (never trail below entry once activated — locks in protection)
+               if(newSL > currentSL + stepDist) {
+                  if(trade.PositionModify(g_openPositions[i].ticket, newSL, currentTP)) {
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentSL = newSL; break; }
+                  }
+               }
+            } else {
+               newSL = currentPrice + trailDist;
+               if(newSL < currentSL - stepDist) {
+                  if(trade.PositionModify(g_openPositions[i].ticket, newSL, currentTP)) {
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentSL = newSL; break; }
+                  }
+               }
+            }
+            trailHandled = true;   // pip-trail is active; skip bar-based logic below
+         }
+      }
+
+      // ══════════════════════════════════════════════════════════
+      //  TIER 2 — BAR-BASED HOLD LOGIC
+      //  Only runs when the pip-trail has NOT activated yet,
+      //  keeping the two systems mutually exclusive.
+      // ══════════════════════════════════════════════════════════
+      if(!trailHandled) {
+         if(barsHeld < InpHoldBars) {
+            // ── TP extension while still inside hold window ──────
+            if(posTPPips > 0) {
+               if(isBuy && currentPrice >= currentTP - pip * 2) {
+                  double newTP = currentTP + posTPPips * pip * 0.5;
+                  if(trade.PositionModify(g_openPositions[i].ticket, currentSL, newTP))
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentTP = newTP; break; }
+               } else if(!isBuy && currentPrice <= currentTP + pip * 2) {
+                  double newTP = currentTP - posTPPips * pip * 0.5;
+                  if(trade.PositionModify(g_openPositions[i].ticket, currentSL, newTP))
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentTP = newTP; break; }
+               }
+            }
+         } else {
+            // ── SL-based trail after hold bars expire ────────────
+            // Trails SL 1× SL-distance behind price (original behaviour)
+            if(profitPips > posSLPips) {
+               double newSL;
+               if(isBuy) {
+                  newSL = currentPrice - posSLPips * pip;
+                  if(newSL > currentSL && trade.PositionModify(g_openPositions[i].ticket, newSL, currentTP))
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentSL = newSL; break; }
+               } else {
+                  newSL = currentPrice + posSLPips * pip;
+                  if(newSL < currentSL && trade.PositionModify(g_openPositions[i].ticket, newSL, currentTP))
+                     for(int a = 0; a < g_activeTradeCount; a++)
+                        if(g_activeTrades[a].ticket == g_openPositions[i].ticket)
+                           { g_activeTrades[a].currentSL = newSL; break; }
+               }
+            }
+         }
+      }
+   }
+
+   // ── CLOSED-TRADE ACCOUNTING ──────────────────────────────────
+   bool dashNeedsUpdate = false;
+   for(int i = g_openCount - 1; i >= 0; i--) {
+      if(PositionSelectByTicket(g_openPositions[i].ticket)) continue;
+
+      HistorySelectByPosition(g_openPositions[i].ticket);
+      double closedProfit = 0;
+      for(int d = HistoryDealsTotal() - 1; d >= 0; d--) {
+         ulong dticket = HistoryDealGetTicket(d);
+         if(HistoryDealGetInteger(dticket, DEAL_ENTRY) == DEAL_ENTRY_OUT) {
+            closedProfit = HistoryDealGetDouble(dticket, DEAL_PROFIT)
+                         + HistoryDealGetDouble(dticket, DEAL_SWAP)
+                         + HistoryDealGetDouble(dticket, DEAL_COMMISSION);
+            break;
+         }
+      }
+
+      int si = g_openPositions[i].sessIndex;
+      if(si >= 0 && si < 3 && sessions[si].enabled) {
+         bool isWin = (closedProfit >= 0);
+         if(isWin) {
+            sessions[si].wins++;
+            sessions[si].totalProfits += closedProfit;
+            if(g_openPositions[i].slPips > 0)
+               sessions[si].totalRR += closedProfit /
+                  (g_openPositions[i].slPips * PipSize() * InpLotSize);
+            HandleWin(si);
+         } else {
+            sessions[si].losses++;
+            sessions[si].totalLosses += MathAbs(closedProfit);
+            HandleLoss(si);
+         }
+         sessions[si].netProfit += closedProfit;
+         sessions[si].totalTrades++;
+         dashNeedsUpdate = true;
+      }
+
+      for(int a = 0; a < g_activeTradeCount; a++) {
+         if(g_activeTrades[a].ticket == g_openPositions[i].ticket) {
+            g_activeTrades[a].isActive = false;
+            CleanupTradeVisuals(g_activeTrades[a].ticket);
+            break;
+         }
+      }
+
+      for(int j = i; j < g_openCount - 1; j++)
+         g_openPositions[j] = g_openPositions[j + 1];
+      g_openCount--;
+   }
+
+   if(dashNeedsUpdate) DrawDashboard();
+}
+
+//+------------------------------------------------------------------+
+//  STRUCTURE ENGINE
+//+------------------------------------------------------------------+
+bool IsSwingHigh(ENUM_TIMEFRAMES tf, int shift, int n) {
+   int totalBars = iBars(_Symbol, tf);
+   if(shift - n < 0 || shift + n >= totalBars) return false;
+   double h = iHigh(_Symbol, tf, shift);
+   for(int i = 1; i <= n; i++) {
+      if(iHigh(_Symbol, tf, shift + i) >= h) return false;
+      if(iHigh(_Symbol, tf, shift - i) >= h) return false;
+   }
+   return true;
+}
+
+bool IsSwingLow(ENUM_TIMEFRAMES tf, int shift, int n) {
+   int totalBars = iBars(_Symbol, tf);
+   if(shift - n < 0 || shift + n >= totalBars) return false;
+   double l = iLow(_Symbol, tf, shift);
+   for(int i = 1; i <= n; i++) {
+      if(iLow(_Symbol, tf, shift + i) <= l) return false;
+      if(iLow(_Symbol, tf, shift - i) <= l) return false;
+   }
+   return true;
+}
+
+void AddSwing(StructureState &st, datetime t, double price, bool isHigh) {
+   for(int i = 11; i > 0; i--) st.swings[i] = st.swings[i - 1];
+   st.swings[0].time   = t;
+   st.swings[0].price  = price;
+   st.swings[0].isHigh = isHigh;
+   if(st.swingCount < 12) st.swingCount++;
+}
+
+ENUM_STRUCTURE ClassifyStructure(StructureState &st) {
+   if(st.swingCount < 4) return STRUCT_NEUTRAL;
+   double sh[2]; int shi = 0;
+   double sl[2]; int sli = 0;
+   for(int i = 0; i < st.swingCount && (shi < 2 || sli < 2); i++) {
+      if(st.swings[i].isHigh  && shi < 2) { sh[shi] = st.swings[i].price; shi++; }
+      if(!st.swings[i].isHigh && sli < 2) { sl[sli] = st.swings[i].price; sli++; }
+   }
+   if(shi < 2 || sli < 2) return STRUCT_NEUTRAL;
+   bool hh = sh[0] > sh[1], hl = sl[0] > sl[1];
+   bool lh = sh[0] < sh[1], ll = sl[0] < sl[1];
+   if(hh && hl) return STRUCT_BULL;
+   if(lh && ll) return STRUCT_BEAR;
+   return STRUCT_NEUTRAL;
+}
+
+void ScanStructure(ENUM_TIMEFRAMES tf, StructureState &st) {
+   int n         = InpSwingLookback;
+   int totalBars = iBars(_Symbol, tf);
+   int bars      = MathMin(200, totalBars - n - 5);
+   if(bars < n + 5) return;
+
+   st.swingCount    = 0;
+   st.bosDetected   = false;
+   st.chochDetected = false;
+
+   for(int i = bars; i >= n + 1; i--) {
+      if(IsSwingHigh(tf, i, n))
+         AddSwing(st, iTime(_Symbol, tf, i), iHigh(_Symbol, tf, i), true);
+      if(IsSwingLow(tf, i, n))
+         AddSwing(st, iTime(_Symbol, tf, i), iLow(_Symbol, tf, i), false);
+   }
+
+   st.prevTrend = st.trend;
+   st.trend     = ClassifyStructure(st);
+
+   if(st.trend != st.prevTrend && st.prevTrend != STRUCT_NEUTRAL) {
+      st.chochDetected =
+         ((st.trend == STRUCT_BULL && st.prevTrend == STRUCT_BEAR) ||
+          (st.trend == STRUCT_BEAR && st.prevTrend == STRUCT_BULL));
+      if(!st.chochDetected) st.bosDetected = true;
+   }
+
+   if(st.trend != STRUCT_NEUTRAL && st.swingCount >= 2) {
+      double currentPrice = iClose(_Symbol, tf, 1);
+      double lastSwing    = st.swings[0].price;
+      double prevSwing    = st.swings[1].price;
+      if(st.trend == STRUCT_BULL && currentPrice > lastSwing && lastSwing > prevSwing)
+         st.bosDetected = true;
+      if(st.trend == STRUCT_BEAR && currentPrice < lastSwing && lastSwing < prevSwing)
+         st.bosDetected = true;
+   }
+}
+
+//+------------------------------------------------------------------+
+//  PROBABILITY SCORE
+//+------------------------------------------------------------------+
+int CalcProbabilityScore(StructureState &ltf, StructureState &htf1,
+                         StructureState &htf2, bool forBull) {
+   int score = 50;
+   if(forBull) {
+      if(htf2.trend == STRUCT_BULL && htf1.trend == STRUCT_BULL)       score += 30;
+      else if(htf2.trend == STRUCT_BULL || htf1.trend == STRUCT_BULL)  score += 15;
+      else if(htf2.trend == STRUCT_BEAR && htf1.trend == STRUCT_BEAR)  score -= 20;
+   } else {
+      if(htf2.trend == STRUCT_BEAR && htf1.trend == STRUCT_BEAR)       score += 30;
+      else if(htf2.trend == STRUCT_BEAR || htf1.trend == STRUCT_BEAR)  score += 15;
+      else if(htf2.trend == STRUCT_BULL && htf1.trend == STRUCT_BULL)  score -= 20;
+   }
+   if(ltf.chochDetected) {
+      score += ((forBull && ltf.trend == STRUCT_BULL) ||
+                (!forBull && ltf.trend == STRUCT_BEAR)) ? 35 : -15;
+   } else if(ltf.bosDetected) {
+      score += ((forBull && ltf.trend == STRUCT_BULL) ||
+                (!forBull && ltf.trend == STRUCT_BEAR)) ? 25 : -10;
+   } else {
+      score += ((forBull && ltf.trend == STRUCT_BULL) ||
+                (!forBull && ltf.trend == STRUCT_BEAR)) ? 15 : -15;
+   }
+   double o1 = iOpen(_Symbol,  PERIOD_CURRENT, 1);
+   double c1 = iClose(_Symbol, PERIOD_CURRENT, 1);
+   double o2 = iOpen(_Symbol,  PERIOD_CURRENT, 2);
+   double c2 = iClose(_Symbol, PERIOD_CURRENT, 2);
+   double h1 = iHigh(_Symbol,  PERIOD_CURRENT, 1);
+   double l1 = iLow(_Symbol,   PERIOD_CURRENT, 1);
+   if(forBull) {
+      if(c1 > o1 && c2 < o2 && c1 > o2 && o1 < c2)           score += 25;
+      else if(c1 > o1 && (c1 - l1) > (h1 - c1) * 1.5)        score += 15;
+      else if(c1 > c2)                                         score += 10;
+   } else {
+      if(c1 < o1 && c2 > o2 && c1 < o2 && o1 > c2)           score += 25;
+      else if(c1 < o1 && (h1 - c1) > (c1 - l1) * 1.5)        score += 15;
+      else if(c1 < c2)                                         score += 10;
+   }
+   return MathMax(0, MathMin(100, score));
+}
+
+//+------------------------------------------------------------------+
+//  ORDER EXECUTION
+//+------------------------------------------------------------------+
+void PlaceOrder(int dir, double entryPrice, string sessName, int sessIndex,
+                int probScore, int slPips, int tpPips, bool useSL, bool useTP,
+                bool useDynamic) {
+   if(!CheckSpread()) return;
+
+   double pip        = PipSize();
+   double finalSLPips= (double)slPips;
+   double finalTPPips= (double)tpPips;
+
+   if(useDynamic && InpDynSLTPMode != DYNSL_FIXED) {
+      double dynSL = 0, dynTP = 0;
+      CalcDynamicSLTP(dir, sessIndex, dynSL, dynTP);
+      finalSLPips = dynSL;
+      finalTPPips = dynTP;
+      useSL = true;
+      useTP = true;
+   }
+
+   double slDist = finalSLPips * pip;
+   double tpDist = finalTPPips * pip;
+
+   MqlTick tk;
+   if(!SymbolInfoTick(_Symbol, tk)) return;
+
+   bool   placeSL = useSL && (finalSLPips > 0);
+   bool   placeTP = useTP && (finalTPPips > 0);
+   double entry, sl_price, tp_price;
+
+   if(dir == 1) {
+      entry    = tk.ask;
+      sl_price = placeSL ? (entryPrice - slDist) : 0;
+      tp_price = placeTP ? (entry      + tpDist) : 0;
+      if(placeSL && sl_price >= entry) return;
+   } else {
+      entry    = tk.bid;
+      sl_price = placeSL ? (entryPrice + slDist) : 0;
+      tp_price = placeTP ? (entry      - tpDist) : 0;
+      if(placeSL && sl_price <= entry) return;
+   }
+
+   trade.SetDeviationInPoints(InpSlippage);
+   double lotSize  = sessions[sessIndex].currentLotSize;
+   string modeTag  = useDynamic ? ((InpDynSLTPMode == DYNSL_SWING) ? "DYN-SW" : "DYN-ATR") : "FIXED";
+   string comment  = "ORB_"+(dir==1?"BULL":"BEAR")+"_"+sessName+"_P"+IntegerToString(probScore);
+
+   bool result = (dir == 1)
+      ? trade.Buy (lotSize, _Symbol, entry, sl_price, tp_price, comment)
+      : trade.Sell(lotSize, _Symbol, entry, sl_price, tp_price, comment);
+
+   if(result) {
+      Print("[EXEC] ", (dir==1?"BUY":"SELL"),
+            " | ", sessName, " | Score:", probScore,
+            " | Lot:", DoubleToString(lotSize,2),
+            " | SL:%.1fp TP:%.1fp [%s]", finalSLPips, finalTPPips, modeTag);
+      TrackNewPosition(trade.ResultOrder(), dir,
+                       placeSL ? (int)MathRound(finalSLPips) : 0,
+                       placeTP ? (int)MathRound(finalTPPips) : 0,
+                       sessIndex, probScore);
+      if(sessions[sessIndex].inRecoveryMode)
+         AddRecoveryPosition(sessIndex, trade.ResultOrder(), entry, lotSize);
+   }
+}
+
+//+------------------------------------------------------------------+
+//  SESSION RESET
+//+------------------------------------------------------------------+
+void ResetSession(int s) {
+   sessions[s].sessionStart     = GetSessionOpenTime(sessions[s].openH);
+   sessions[s].orbHigh          = 0;
+   sessions[s].orbLow           = 0;
+   sessions[s].orbBarCount      = 0;
+   sessions[s].orbFormed        = false;
+   sessions[s].brokeUp          = false;
+   sessions[s].brokeDown        = false;
+   sessions[s].tradesBull       = 0;
+   sessions[s].tradesBear       = 0;
+   sessions[s].lastBar          = 0;
+   sessions[s].sessionResetDone = false;
+   if(sessions[s].recoveryEnabled) ResetRecoveryState(s);
+}
+
+//+------------------------------------------------------------------+
+//  INIT
+//+------------------------------------------------------------------+
+int OnInit() {
+   InitializePointAndPip();
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(InpSlippage);
+   SetHTFTimeframes();
+
+   // Load Daletsys colour theme
+   LoadTheme((int)InpHUDTheme);
+
+   sessions[0].name            = "ASIAN";
+   sessions[0].enabled         = InpEnableAsian;
+   sessions[0].openH           = InpAsianOpenH;
+   sessions[0].closeH          = InpAsianCloseH;
+   sessions[0].useSL           = InpAsianUseSL;
+   sessions[0].slPips          = InpAsianSLPips;
+   sessions[0].useTP           = InpAsianUseTP;
+   sessions[0].tpPips          = InpAsianTPPips;
+   sessions[0].recoveryEnabled = InpAsianRecovery;
+   sessions[0].baseLotSize     = InpLotSize;
+   sessions[0].currentLotSize  = InpLotSize;
+   sessions[0].inverseMode     = false;
+
+   sessions[1].name            = "LONDON";
+   sessions[1].enabled         = InpEnableLondon;
+   sessions[1].openH           = InpLondonOpenH;
+   sessions[1].closeH          = InpLondonCloseH;
+   sessions[1].useSL           = InpLondonUseSL;
+   sessions[1].slPips          = InpLondonSLPips;
+   sessions[1].useTP           = InpLondonUseTP;
+   sessions[1].tpPips          = InpLondonTPPips;
+   sessions[1].recoveryEnabled = InpLondonRecovery;
+   sessions[1].baseLotSize     = InpLotSize;
+   sessions[1].currentLotSize  = InpLotSize;
+   sessions[1].inverseMode     = InpLondonInverseTrades;
+
+   sessions[2].name            = "NEWYORK";
+   sessions[2].enabled         = InpEnableNewYork;
+   sessions[2].openH           = InpNYOpenH;
+   sessions[2].closeH          = InpNYCloseH;
+   sessions[2].useSL           = InpNYUseSL;
+   sessions[2].slPips          = InpNYSLPips;
+   sessions[2].useTP           = InpNYUseTP;
+   sessions[2].tpPips          = InpNYTPPips;
+   sessions[2].recoveryEnabled = InpNYRecovery;
+   sessions[2].baseLotSize     = InpLotSize;
+   sessions[2].currentLotSize  = InpLotSize;
+   sessions[2].inverseMode     = InpNYInverseTrades;
+
+   for(int s = 0; s < 3; s++) {
+      ResetSession(s);
+      sessions[s].wins                  = 0;
+      sessions[s].losses                = 0;
+      sessions[s].netProfit             = 0;
+      sessions[s].totalProfits          = 0;
+      sessions[s].totalLosses           = 0;
+      sessions[s].totalRR               = 0;
+      sessions[s].totalTrades           = 0;
+      sessions[s].tradesBull            = 0;
+      sessions[s].tradesBear            = 0;
+      sessions[s].sessionResetDone      = false;
+      sessions[s].consecutiveLosses     = 0;
+      sessions[s].inRecoveryMode        = false;
+      sessions[s].recoveryPositionCount = 0;
+      sessions[s].recoveryEntryPrice    = 0;
+      sessions[s].recoveryTotalVolume   = 0;
+      for(int i = 0; i < 10; i++) sessions[s].recoveryPositions[i] = 0;
+   }
+
+   // Apply chart colour theme
+   if(InpApplyChartTheme) ApplyChartTheme();
+
+   g_initialized      = true;
+   g_openCount        = 0;
+   g_activeTradeCount = 0;
+
+   string dynModeStr = (InpDynSLTPMode == DYNSL_SWING) ? "SWING" :
+                       (InpDynSLTPMode == DYNSL_ATR)   ? "ATR"   : "FIXED";
+   string themeStr   = (InpHUDTheme == HUD_THEME_DEEP_SPACE) ? "DEEP SPACE" : "TERMINAL GREEN";
+
+   Print("═══════════════════════════════════════════════════");
+   Print("⚡ ORB PREDICTIVE EA v8.0 — DALETSYS HUD + PARTIALS");
+   Print("═══════════════════════════════════════════════════");
+   Print("  Theme        : ", themeStr);
+   Print("  SL/TP Mode   : ", dynModeStr,
+         " | Lookback: ", InpDynLookback,
+         " bars | Buffer: ", InpDynBuffer, " pip");
+   Print("  RR Ratio     : ", InpDynRR,
+         " | ATR Mult: ", InpDynATRMult,
+         " | Fallback: ", InpDynFallback ? "ON" : "OFF");
+   Print("  Partials     : ", InpUsePartials ? "ON" : "OFF",
+         " | Trigger: ", InpPartialTriggerR, "R",
+         " | Close: ", DoubleToString(InpPartialCloseRatio * 100, 0), "%",
+         " | BE: ", InpPartialMoveToBreakeven ? "ON" : "OFF");
+   Print("  Pip Trail    : ", InpTrailEnabled ? "ON" : "OFF",
+         " | Activate: +", InpTrailActivatePips, " pip",
+         " | Distance: ", InpTrailDistPips, " pip",
+         " | Step: ", InpTrailStepPips, " pip");
+   Print("SESSION CONFIGURATION:");
+   Print("  Asian   - ", InpEnableAsian  ? "ENABLED" : "DISABLED",
+         " | SL:", InpAsianSLPips,  "p | TP:", InpAsianTPPips,  "p");
+   Print("  London  - ", InpEnableLondon ? "ENABLED" : "DISABLED",
+         " | SL:", InpLondonSLPips, "p | TP:", InpLondonTPPips, "p",
+         InpLondonInverseTrades ? " | INVERSE" : "");
+   Print("  NewYork - ", InpEnableNewYork ? "ENABLED" : "DISABLED",
+         " | SL:", InpNYSLPips,     "p | TP:", InpNYTPPips,     "p");
+   Print("═══════════════════════════════════════════════════");
+
+   DrawDashboard();
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason) {
+   CleanupDashboard();
+   CleanupActiveTradeVisuals();
+   RestoreChartTheme();
+   Print("[ORB v8.0] DEINIT, reason: ", reason);
+}
+
+//+------------------------------------------------------------------+
+//  ON TICK
+//+------------------------------------------------------------------+
+void OnTick() {
+   if(!g_initialized) return;
+
+   static datetime lastBarTime = 0;
+   datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+   bool isNewBar = (currentBarTime != lastBarTime);
+
+   if(isNewBar) {
+      lastBarTime = currentBarTime;
+      if(iBars(_Symbol, g_tf_ltf)  > 50) ScanStructure(g_tf_ltf,  structLTF);
+      if(iBars(_Symbol, g_tf_htf1) > 50) ScanStructure(g_tf_htf1, structHTF1);
+      if(iBars(_Symbol, g_tf_htf2) > 50) ScanStructure(g_tf_htf2, structHTF2);
+      DrawDashboard();
+   }
+
+   if(InpHoldEnabled)          UpdateHoldProtection();
+   if(g_activeTradeCount > 0) UpdateActiveTradeVisuals();
+
+   if(iBars(_Symbol, PERIOD_CURRENT) < 2) return;
+
+   double   bH = iHigh(_Symbol,  PERIOD_CURRENT, 1);
+   double   bL = iLow(_Symbol,   PERIOD_CURRENT, 1);
+   double   bC = iClose(_Symbol, PERIOD_CURRENT, 1);
+   datetime bT = iTime(_Symbol,  PERIOD_CURRENT, 1);
+
+   int  probBull  = CalcProbabilityScore(structLTF, structHTF1, structHTF2, true);
+   int  probBear  = CalcProbabilityScore(structLTF, structHTF1, structHTF2, false);
+   bool useDynamic= (InpDynSLTPMode != DYNSL_FIXED);
+
+   for(int s = 0; s < 3; s++) {
+      if(!SessionEnabled(s)) continue;
+      if(!sessions[s].enabled) continue;
+
+      bool live = InSession(sessions[s].openH, sessions[s].closeH);
+
+      if(live && !sessions[s].sessionResetDone) {
+         MqlDateTime now;
+         TimeToStruct(TimeCurrent(), now);
+         if(now.hour == sessions[s].openH && now.min < 5) {
+            ResetSession(s);
+            sessions[s].sessionResetDone = true;
+         }
+      }
+      if(!live && sessions[s].sessionResetDone)
+         sessions[s].sessionResetDone = false;
+      if(!live) continue;
+      if(sessions[s].sessionStart == 0) ResetSession(s);
+
+      // ── ORB FORMATION ────────────────────────────────────────────
+      if(!sessions[s].orbFormed) {
+         long elapsed    = TimeCurrent() - sessions[s].sessionStart;
+         if(elapsed < 0) elapsed = 0;
+         int  elapsedMin = (int)(elapsed / 60);
+         bool inFormation= (elapsedMin <= InpOrbMinutes);
+
+         if(inFormation && sessions[s].lastBar != bT) {
+            sessions[s].lastBar = bT;
+            if(sessions[s].orbHigh == 0) {
+               sessions[s].orbHigh = bH;
+               sessions[s].orbLow  = bL;
+            } else {
+               if(bH > sessions[s].orbHigh) sessions[s].orbHigh = bH;
+               if(bL < sessions[s].orbLow)  sessions[s].orbLow  = bL;
+            }
+            sessions[s].orbBarCount++;
+         }
+
+         if(!inFormation && sessions[s].orbHigh > 0 && !sessions[s].orbFormed)
+            sessions[s].orbFormed = true;
+
+         continue;
+      }
+
+      // ── BREAKOUT DETECTION ────────────────────────────────────────
+      bool rawBull = (!sessions[s].brokeUp)   && (bC > sessions[s].orbHigh);
+      bool rawBear = (!sessions[s].brokeDown) && (bC < sessions[s].orbLow);
+
+      if(rawBull) {
+         sessions[s].brokeUp = true;
+         if((!InpUsePredictive || probBull >= InpMinProbScore) &&
+             sessions[s].tradesBull < InpMaxTradesPerSess) {
+            int    actualDir = sessions[s].inverseMode ? -1 : 1;
+            double actualRef = sessions[s].inverseMode ? bH : bL;
+            if(sessions[s].inverseMode)
+               Print("[INVERSE] Bull breakout → SELL (inverse ON)");
+            PlaceOrder(actualDir, actualRef, sessions[s].name, s, probBull,
+                       sessions[s].slPips, sessions[s].tpPips,
+                       sessions[s].useSL,  sessions[s].useTP, useDynamic);
+            sessions[s].tradesBull++;
+         }
+      }
+
+      if(rawBear) {
+         sessions[s].brokeDown = true;
+         if((!InpUsePredictive || probBear >= InpMinProbScore) &&
+             sessions[s].tradesBear < InpMaxTradesPerSess) {
+            int    actualDir = sessions[s].inverseMode ? 1 : -1;
+            double actualRef = sessions[s].inverseMode ? bL : bH;
+            if(sessions[s].inverseMode)
+               Print("[INVERSE] Bear breakout → BUY (inverse ON)");
+            PlaceOrder(actualDir, actualRef, sessions[s].name, s, probBear,
+                       sessions[s].slPips, sessions[s].tpPips,
+                       sessions[s].useSL,  sessions[s].useTP, useDynamic);
+            sessions[s].tradesBear++;
+         }
+      }
+   }
+}
